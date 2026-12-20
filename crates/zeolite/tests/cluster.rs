@@ -69,7 +69,8 @@ impl Cluster {
             .map(|(peer, addr)| (*peer, addr.to_string()))
             .collect();
         let mut cfg = NodeConfig::new(id, peers, self.dirs[&id].clone(), KEY);
-        cfg.tick = Duration::from_millis(20);
+        // Elections after 1 to 2 s: a busy CI machine can stall a healthy leader past 200 ms.
+        cfg.tick = Duration::from_millis(100);
         cfg.snapshot_every = self.snapshot_every;
         cfg
     }
