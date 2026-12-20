@@ -120,6 +120,23 @@ impl Cluster {
         panic!("proposal timed out");
     }
 
+    /// Reads the counter by adding zero. Unlike other writes, this one is safe to repeat when
+    /// leadership changes mid-request and the outcome is unknown.
+    async fn read_counter(&self) -> i64 {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            let leader = self.leader().await;
+            match self.nodes[&leader].propose(&add(0)).await {
+                Ok(output) => return executed_value(output),
+                Err(ProposeFailure::NotLeader { .. } | ProposeFailure::Unknown) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(other) => panic!("read failed: {other}"),
+            }
+        }
+        panic!("read timed out");
+    }
+
     /// Waits for every live node to reach one applied index and one state digest.
     async fn converged(&self) -> String {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -262,8 +279,7 @@ async fn a_full_cluster_restart_recovers_from_disk() {
         cluster.restart(*id).await;
     }
     // Commit a no-op-equivalent read before comparing, so that the log has been replayed.
-    cluster.leader().await;
-    assert_eq!(executed_value(cluster.propose(&add(0)).await), 7);
+    assert_eq!(cluster.read_counter().await, 7);
     let digest_after = cluster.converged().await;
     assert_eq!(
         digest_before, digest_after,
