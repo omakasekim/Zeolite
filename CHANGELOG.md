@@ -3,6 +3,19 @@
 Versions follow this rule: a bug or security fix increments `0.0.X`, and new functionality
 or new platform support increments `0.X.0`.
 
+## [0.3.1] - 2026-12-22
+
+Security
+
+- wasmtime 51 -> 52 and Cranelift 0.138 -> 0.139, and `postcard` now builds without its
+  default `heapless-cas` feature (Zeolite only uses `to_allocvec`/`from_bytes`). `heapless`
+  0.7.17 and `atomic-polyfill` leave the dependency tree, so `cargo audit` goes from 9
+  unsoundness warnings (RUSTSEC-2026-0574 to 0582) plus 1 ignored advisory
+  (RUSTSEC-2023-0089) to none. `.cargo/audit.toml` is removed because nothing is ignored.
+  The postcard encoding, the WAL and the Raft wire format are unchanged.
+- Lockfile refresh: tokio 1.55.0, regalloc2 0.15.4, smallvec 1.16.7 and other patch
+  releases. 199 crates, down from 209.
+
 ## [0.3.0] - 2026-11-26
 
 Added

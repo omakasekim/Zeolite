@@ -42,6 +42,10 @@ Apple Silicon 디버그 빌드 기준:
 
 버그 수정 및 보안 패치는 `0.0.X`, 신규 기능 및 플랫폼 지원 추가는 `0.X.0`을 증가시킵니다. 세부 사항은 [CHANGELOG.md](CHANGELOG.md)를 참조하십시오.
 
+## 0.3.1 변경 사항
+
+- **의존성 보안**: wasmtime 52와 Cranelift 0.139로 올리고 `postcard`의 기본 기능(`heapless-cas`)을 껐습니다. `heapless` 0.7과 `atomic-polyfill`이 의존성 트리에서 빠져 `cargo audit` 경고 9건(RUSTSEC-2026-0574~0582)과 무시 목록 1건(RUSTSEC-2023-0089)이 사라졌습니다. 저장 및 전송 형식은 바뀌지 않았습니다.
+
 ## 0.3.0 변경 사항
 
 - **워크로드 목록/조회 API**: `GET /v1/functions[?tenant=...]` 및 `GET /v1/functions/{tenant}/{name}`으로 배포된 Zel/Wasm/VM 워크로드 메타데이터와 Zel 선형 메모리 SHA-256 다이제스트를 안전하게(시크릿 비노출) 조회할 수 있습니다.
