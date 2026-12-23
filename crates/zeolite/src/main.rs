@@ -120,7 +120,8 @@ type AnyError = Box<dyn std::error::Error + Send + Sync>;
 fn read_key(path: &PathBuf) -> Result<[u8; 32], AnyError> {
     let text = std::fs::read_to_string(path)?;
     let text = text.trim();
-    if text.len() != 64 {
+    // Checked before slicing, which would panic inside a multi-byte character.
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("the key file must hold exactly 64 hex characters".into());
     }
     let mut key = [0u8; 32];
@@ -150,7 +151,13 @@ async fn serve(
 ) -> Result<(), AnyError> {
     let key = read_key(&key_file)?;
     let token = match &token_file {
-        Some(path) => Some(std::fs::read_to_string(path)?.trim().as_bytes().to_vec()),
+        Some(path) => {
+            let token = std::fs::read_to_string(path)?.trim().as_bytes().to_vec();
+            if token.is_empty() {
+                return Err(format!("the token file {} is empty", path.display()).into());
+            }
+            Some(token)
+        }
         None => {
             eprintln!(
                 "warning: no --token-file was given, so mutating endpoints are open to anyone who can reach them"
@@ -163,7 +170,12 @@ async fn serve(
     let mut peer_http = BTreeMap::new();
     for text in &peers {
         let (peer, raft_addr, http_addr) = parse_peer(text)?;
-        peer_raft.insert(peer, raft_addr);
+        if peer == id {
+            return Err(format!("--peer {peer} is this node's own --id").into());
+        }
+        if peer_raft.insert(peer, raft_addr).is_some() {
+            return Err(format!("--peer {peer} is given twice").into());
+        }
         peer_http.insert(peer, http_addr);
     }
 
@@ -173,12 +185,16 @@ async fn serve(
         raft_listener,
     )?);
     let runtime = Arc::new(Runtime::new()?);
-    let gateway = Gateway::new(node, runtime, token.as_deref(), peer_http);
+    let gateway = Gateway::new(node.clone(), runtime, token.as_deref(), peer_http);
 
     let listener = tokio::net::TcpListener::bind(&http).await?;
     eprintln!("node {id}: consensus on {raft}, gateway on {http}");
-    axum::serve(listener, router(gateway)).await?;
-    Ok(())
+    // Without its consensus thread, after a disk error for example, a node would answer
+    // every request with an error for ever. Exiting lets a supervisor restart it.
+    tokio::select! {
+        served = async { axum::serve(listener, router(gateway)).await } => Ok(served?),
+        reason = node.ended() => Err(format!("node {id} stopped: {reason}").into()),
+    }
 }
 
 struct ZelRun {
@@ -228,8 +244,13 @@ fn run_zel(
         Module::compile(&source)?
     };
     let backends: &[Backend] = if compare {
+        if !module.has_jit() {
+            return Err(
+                "this program is too complex to compile, so only the interpreter runs it".into(),
+            );
+        }
         &[Backend::Interpreter, Backend::Jit]
-    } else if interpret {
+    } else if !module.has_jit() {
         &[Backend::Interpreter]
     } else {
         &[Backend::Jit]
@@ -393,7 +414,9 @@ fn run_vm(
         return Err("give one of --kernel, --blob-long, --blob-real or --blob-aarch64".into());
     };
     let mut cfg = VmConfig::new(payload);
-    cfg.memory_bytes = memory_mib << 20;
+    cfg.memory_bytes = memory_mib
+        .checked_mul(1 << 20)
+        .ok_or("--memory-mib is too large")?;
     cfg.timeout = Duration::from_secs(timeout_secs);
     let outcome = zeolite_vmm::run(cfg)?;
     if json {

@@ -12,7 +12,7 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc as async_mpsc, oneshot};
+use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
 use zeolite_raft::{
     Config, Envelope, Index, NodeId, ProposeError, Raft, Ready, Role, Storage, Term, TransferError,
     Transport, TransportConfig,
@@ -138,6 +138,8 @@ pub struct Node {
     forwarder: tokio::task::JoinHandle<()>,
     _transport: Arc<Transport>,
     raft_addr: std::net::SocketAddr,
+    /// Why the consensus thread ended, once it has.
+    ended: watch::Receiver<Option<String>>,
 }
 
 impl Node {
@@ -185,10 +187,21 @@ impl Node {
             was_leader: false,
         };
         let tick = cfg.tick;
+        let (ended_tx, ended) = watch::channel(None);
         let thread = std::thread::Builder::new()
             .name(format!("zeolite-raft-{}", cfg.id))
             .stack_size(4 << 20)
-            .spawn(move || driver.run(rx, tick))?;
+            .spawn(move || {
+                let run = std::panic::AssertUnwindSafe(|| driver.run(rx, tick));
+                let result = std::panic::catch_unwind(run)
+                    .unwrap_or_else(|_| Err(io::Error::other("the consensus thread panicked")));
+                let reason = match &result {
+                    Ok(()) => "the node was stopped".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                ended_tx.send_replace(Some(reason));
+                result
+            })?;
 
         Ok(Node {
             id: cfg.id,
@@ -198,6 +211,7 @@ impl Node {
             forwarder,
             _transport: transport,
             raft_addr,
+            ended,
         })
     }
 
@@ -240,6 +254,16 @@ impl Node {
     /// Read access to the local replica of the state machine.
     pub fn state(&self) -> Arc<RwLock<State>> {
         self.state.clone()
+    }
+
+    /// Waits until the consensus thread ends and says why. Without that thread the node
+    /// can neither vote nor apply anything, so a server should exit when this returns.
+    pub async fn ended(&self) -> String {
+        let mut ended = self.ended.clone();
+        match ended.wait_for(Option::is_some).await {
+            Ok(reason) => reason.clone().unwrap_or_default(),
+            Err(_) => "the consensus thread is gone".to_string(),
+        }
     }
 
     /// Stops the node and waits for its consensus thread to finish.

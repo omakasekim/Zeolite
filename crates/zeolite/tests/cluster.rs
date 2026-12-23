@@ -1021,6 +1021,65 @@ async fn inventory_readonly_query_and_prometheus_metrics() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A query runs for as long as its gas lasts. It used to hold the state lock all that time,
+/// so the consensus thread could not apply anything or send heartbeats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_query_does_not_stall_consensus() {
+    let (s, dir) = single_node_gateway(None).await;
+    let source = b"fn spin() { while 1 { } return 0; } fn one() { return 1; }";
+    let path = "/v1/functions/acme/spin";
+    let r = http(s.addr, "PUT", &format!("{path}?kind=zel"), &[], source).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+
+    let running = Arc::new(AtomicU64::new(4));
+    let mut queries = Vec::new();
+    for _ in 0..4 {
+        let running = running.clone();
+        let addr = s.addr;
+        queries.push(tokio::spawn(async move {
+            let query = "/v1/functions/acme/spin/query/spin";
+            let r = http(addr, "POST", query, &[], br#"{"gas":1000000000}"#).await;
+            running.fetch_sub(1, Ordering::SeqCst);
+            r.status
+        }));
+    }
+    // Let every query reach the guest, then run commands through consensus.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut during = 0;
+    while running.load(Ordering::SeqCst) == 4 {
+        let r = http(s.addr, "POST", &format!("{path}/execute/one"), &[], b"").await;
+        assert_eq!(r.status, 200);
+        during += 1;
+    }
+    for query in queries {
+        assert_eq!(query.await.unwrap(), 422);
+    }
+    assert!(during >= 3, "only {during} commands were applied");
+    s.server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A node whose disk fails must say so, not linger as a server that refuses everything.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_storage_failure_ends_the_node_with_a_reason() {
+    let mut cluster = Cluster::start(1, 5).await;
+    let id = cluster.leader().await;
+    cluster.propose(&deploy_counter()).await;
+    let node = cluster.nodes.remove(&id).unwrap();
+    // The next snapshot has nowhere to go.
+    std::fs::remove_dir_all(&cluster.dirs[&id]).unwrap();
+    for _ in 0..10 {
+        let _ = node.propose(&add(1)).await;
+    }
+    let reason = tokio::time::timeout(Duration::from_secs(10), node.ended())
+        .await
+        .expect("the node kept running without storage");
+    assert!(reason.contains("No such file"), "{reason}");
+    assert_eq!(node.propose(&add(1)).await, Err(ProposeFailure::Stopped));
+    cluster.cleanup();
+}
+
 #[test]
 fn vm_image_commands_round_trip_through_the_log_encoding() {
     let command = Command::DeployVm {

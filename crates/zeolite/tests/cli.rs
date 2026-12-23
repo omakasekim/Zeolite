@@ -243,3 +243,40 @@ fn wasm_reports_json_output() {
 fn postcard_bytes(command: &Command) -> Vec<u8> {
     postcard::to_allocvec(command).unwrap()
 }
+
+#[test]
+fn serve_rejects_bad_keys_tokens_and_peers() {
+    let dir = temp_path("serve-config");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let good = file("good.key", &"ab".repeat(32));
+    // 64 bytes, but slicing it in pairs lands inside a character.
+    let accented = file("bad.key", &format!("a{}b", "\u{e9}".repeat(31)));
+    let token = file("token", "secret");
+    let empty = file("empty", "\n");
+    let data = dir.join("data").to_str().unwrap().to_string();
+    let peer2 = "2=127.0.0.1:1=127.0.0.1:1";
+    let peer1 = "1=127.0.0.1:1=127.0.0.1:1";
+    for (key, token, peers, expected) in [
+        (&accented, &token, vec![], "64 hex characters"),
+        (&good, &empty, vec![], "is empty"),
+        (&good, &token, vec![peer1], "own --id"),
+        (&good, &token, vec![peer2, peer2], "given twice"),
+    ] {
+        let mut args = vec!["serve", "--id", "1", "--raft", "127.0.0.1:0"];
+        args.extend(["--http", "127.0.0.1:0", "--data", &data]);
+        args.extend(["--key-file", key, "--token-file", token]);
+        for peer in peers {
+            args.extend(["--peer", peer]);
+        }
+        let out = zeolite(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

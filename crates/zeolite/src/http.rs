@@ -5,7 +5,7 @@
 #![allow(clippy::result_large_err)]
 
 use crate::node::{Node, ProposeFailure, TransferFailure};
-use crate::state::{Command, Output, VmImage, Workload, valid_name};
+use crate::state::{Command, Output, VmImage, Workload, digest_of, valid_name};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State as AxumState};
@@ -220,14 +220,37 @@ async fn status(AxumState(gateway): AxumState<Arc<Gateway>>) -> Response {
 }
 
 async fn digest(AxumState(gateway): AxumState<Arc<Gateway>>) -> Response {
-    let state = gateway.node.state();
-    let applied = gateway.node.status().await.map(|s| s.applied);
-    let (digest, workloads) = {
-        let state = state.read().unwrap_or_else(|e| e.into_inner());
-        (state.digest(), state.len())
-    };
-    axum::Json(json!({ "digest": digest, "applied": applied, "workloads": workloads }))
-        .into_response()
+    let mut attempts = 0;
+    loop {
+        let applied = gateway.node.status().await.map(|s| s.applied);
+        let state = gateway.node.state();
+        // Copying and hashing the whole state takes a while, so it happens off the async
+        // workers, and the hashing without the lock the consensus thread needs.
+        let result = tokio::task::spawn_blocking(move || {
+            let (encoded, workloads) = {
+                let state = state.read().unwrap_or_else(|e| e.into_inner());
+                (state.encode(), state.len())
+            };
+            (digest_of(&encoded), workloads)
+        })
+        .await;
+        let (digest, workloads) = match result {
+            Ok(pair) => pair,
+            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        attempts += 1;
+        // A digest is only comparable between nodes together with its index, so commands
+        // applied while it was taken call for another try. A busy node reports no index
+        // rather than a wrong one.
+        let settled = gateway.node.status().await.map(|s| s.applied) == applied;
+        if settled || attempts == 5 {
+            let applied = applied.filter(|_| settled);
+            return axum::Json(
+                json!({ "digest": digest, "applied": applied, "workloads": workloads }),
+            )
+            .into_response();
+        }
+    }
 }
 
 /// Prometheus text exposition metrics for Raft state, workload inventory, and execution counters.
@@ -494,8 +517,14 @@ async fn deploy(
         }
         "wasm" => {
             // Validating here keeps broken modules out of the replicated log entirely.
-            if let Err(e) = gateway.runtime.deploy(&body) {
-                return error(StatusCode::BAD_REQUEST, e);
+            // Compiling can take seconds, so it must not occupy an async worker: those also
+            // carry the consensus traffic.
+            let compiler = gateway.clone();
+            let module = body.clone();
+            match tokio::task::spawn_blocking(move || compiler.compile(&module)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => return error(StatusCode::BAD_REQUEST, e),
+                Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
             }
             Command::DeployWasm {
                 tenant,
@@ -627,8 +656,11 @@ async fn query_zel(
     gateway.zel_queries.fetch_add(1, Ordering::Relaxed);
     let state = gateway.node.state();
     let result = tokio::task::spawn_blocking(move || {
-        let guard = state.read().unwrap_or_else(|e| e.into_inner());
-        guard.query(&tenant, &name, &function, &parsed.args, parsed.gas)
+        let query = state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .prepare_query(&tenant, &name)?;
+        Some(query.run(&function, &parsed.args, parsed.gas))
     })
     .await;
     match result {

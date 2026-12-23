@@ -131,6 +131,35 @@ pub enum Workload {
     },
 }
 
+/// A private copy of a Zel workload's memory with its code, for a read-only call.
+pub struct ZelQuery {
+    memory: Vec<u8>,
+    module: Arc<Module>,
+}
+
+impl ZelQuery {
+    pub fn run(mut self, function: &str, args: &[i64], gas: u64) -> Output {
+        call(&self.module, function, args, &mut self.memory, gas)
+    }
+}
+
+/// Runs a function on the backend this node has for the module.
+fn call(module: &Module, function: &str, args: &[i64], memory: &mut [u8], gas: u64) -> Output {
+    let backend = if module.has_jit() {
+        Backend::Jit
+    } else {
+        Backend::Interpreter
+    };
+    let limits = JitLimits::with_gas(gas.min(MAX_EXEC_GAS));
+    match module.call(backend, function, args, memory, limits) {
+        Ok(outcome) => Output::Executed {
+            result: outcome.result.map_err(|t| t.to_string()),
+            gas_used: outcome.gas_used,
+        },
+        Err(error) => Output::Rejected(error.to_string()),
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     workloads: BTreeMap<(String, String), Workload>,
@@ -211,24 +240,20 @@ impl State {
         args: &[i64],
         gas: u64,
     ) -> Option<Output> {
+        Some(self.prepare_query(tenant, name)?.run(function, args, gas))
+    }
+
+    /// Copies what a query needs out of the state. A query can run for as long as its gas
+    /// lasts, so callers that share the state behind a lock must release it before
+    /// [`ZelQuery::run`]: the consensus thread waits for the same lock to apply commands.
+    pub fn prepare_query(&self, tenant: &str, name: &str) -> Option<ZelQuery> {
         let Workload::Zel { memory, module, .. } = self.get(tenant, name)? else {
             return None;
         };
-        let backend = if module.has_jit() {
-            Backend::Jit
-        } else {
-            Backend::Interpreter
-        };
-        let mut scratch = memory.clone();
-        let limits = JitLimits::with_gas(gas.min(MAX_EXEC_GAS));
-        let output = match module.call(backend, function, args, &mut scratch, limits) {
-            Ok(outcome) => Output::Executed {
-                result: outcome.result.map_err(|t| t.to_string()),
-                gas_used: outcome.gas_used,
-            },
-            Err(error) => Output::Rejected(error.to_string()),
-        };
-        Some(output)
+        Some(ZelQuery {
+            memory: memory.clone(),
+            module: module.clone(),
+        })
     }
 
     pub fn apply(&mut self, command: Command) -> Output {
@@ -320,19 +345,7 @@ impl State {
         else {
             return Output::Rejected("no such Zel workload".into());
         };
-        let backend = if module.has_jit() {
-            Backend::Jit
-        } else {
-            Backend::Interpreter
-        };
-        let limits = JitLimits::with_gas(gas.min(MAX_EXEC_GAS));
-        match module.call(backend, function, args, memory, limits) {
-            Ok(outcome) => Output::Executed {
-                result: outcome.result.map_err(|t| t.to_string()),
-                gas_used: outcome.gas_used,
-            },
-            Err(error) => Output::Rejected(error.to_string()),
-        }
+        call(module, function, args, memory, gas)
     }
 
     /// Canonical encoding of the replicated state, used for snapshots and digests.
@@ -391,11 +404,16 @@ impl State {
 
     /// SHA-256 over the canonical encoding. Replicas at one applied index must agree.
     pub fn digest(&self) -> String {
-        Sha256::digest(self.encode())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        digest_of(&self.encode())
     }
+}
+
+/// The digest of a state given its [`State::encode`] bytes.
+pub fn digest_of(encoded: &[u8]) -> String {
+    Sha256::digest(encoded)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn summarize_workload(tenant: &str, name: &str, workload: &Workload) -> WorkloadSummary {
