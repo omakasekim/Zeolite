@@ -165,6 +165,33 @@ fn memory_growth_is_capped_without_trapping_the_guest() {
 }
 
 #[test]
+fn table_growth_is_capped() {
+    // Table elements are host memory that the linear memory limit does not cover.
+    let runtime = Runtime::new().unwrap();
+    let wasm = module(
+        r#"local.get $ptr
+           ref.null func
+           i32.const 50000000
+           table.grow $t
+           i32.store
+           local.get $ptr
+           i64.extend_i32_u
+           i64.const 32
+           i64.shl
+           i64.const 4
+           i64.or"#,
+        "(table $t 1 funcref)",
+    );
+    let f = deploy(&runtime, &wasm);
+    let out = runtime.invoke(&f, b"", &Limits::default());
+    assert_eq!(
+        out.result.unwrap(),
+        (-1i32).to_le_bytes(),
+        "growth must fail"
+    );
+}
+
+#[test]
 fn a_module_declaring_oversized_memory_fails_at_instantiation() {
     let wasm = wat::parse_str(
         r#"(module

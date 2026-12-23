@@ -28,6 +28,11 @@ use wasmtime::{
 
 const EPOCH_TICK: Duration = Duration::from_millis(5);
 
+/// Most elements one table may hold. Tables live in host memory outside of the linear
+/// memory limit, and `table.grow` costs the guest almost no fuel, so without a cap a
+/// guest could make the host allocate gigabytes.
+const MAX_TABLE_ELEMENTS: usize = 1 << 17;
+
 /// Per-invocation resource budget.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -226,6 +231,7 @@ impl Runtime {
                 .memory_size(limits.max_memory_bytes)
                 .memories(1)
                 .tables(4)
+                .table_elements(MAX_TABLE_ELEMENTS)
                 .instances(1)
                 .trap_on_grow_failure(false)
                 .build(),
