@@ -514,3 +514,42 @@ fn compiled_modules_free_their_code_and_can_be_shared_between_threads() {
         });
     }
 }
+
+#[test]
+fn an_undeclared_variable_is_reported_with_its_line() {
+    let error = Module::compile("fn f() {\n    let a = 1;\n    return a + b;\n}").unwrap_err();
+    assert_eq!(error.to_string(), "line 3: use of undeclared variable `b`");
+}
+
+#[test]
+fn source_built_to_compile_slowly_falls_back_to_the_interpreter() {
+    // Every `if` may or may not reassign one of many live variables, so native code needs
+    // variables times blocks merge points. This source took minutes to compile.
+    let n = 4000;
+    let mut src = String::from("fn f(a, b) {");
+    for i in 0..n {
+        src += &format!("let v{i} = a;");
+    }
+    for i in 0..n {
+        src += &format!("if a {{ v{i} = b; }}");
+    }
+    src += "return v7; }";
+    let started = std::time::Instant::now();
+    let module = Module::compile(&src).unwrap();
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    assert!(!module.has_jit());
+
+    let limits = Limits {
+        gas: 1_000_000,
+        stack_budget: zeolite_jit::MAX_STACK_BUDGET,
+    };
+    let mut memory = [0u8; 8];
+    let run = module.call(Backend::Interpreter, "f", &[1, 5], &mut memory, limits);
+    assert_eq!(run.unwrap().result, Ok(5));
+    // Ordinary programs keep their native code.
+    assert!(
+        Module::compile("fn f(a) { while a { a = a - 1; } return a; }")
+            .unwrap()
+            .has_jit()
+    );
+}

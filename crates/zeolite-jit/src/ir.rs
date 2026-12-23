@@ -66,6 +66,66 @@ impl Function {
     pub fn frame_cost(&self) -> u64 {
         32 * (u64::from(self.n_regs) + 16)
     }
+
+    /// Estimate of the native compiler's superlinear work, in arbitrary units.
+    ///
+    /// A register assigned in several places may need a merge value at every block, and a
+    /// register that lives across blocks occupies the register allocator in each of them,
+    /// at roughly a sixteenth of that price. Both products are quadratic in source size.
+    pub fn compile_cost(&self) -> u64 {
+        const UNUSED: u32 = u32::MAX;
+        let n = self.n_regs as usize;
+        let mut home = vec![UNUSED; n];
+        let mut spans = vec![false; n];
+        let mut defs = vec![0u8; n];
+        for param in 0..self.n_params as usize {
+            home[param] = 0;
+            defs[param] = 1;
+        }
+        for (id, block) in self.blocks.iter().enumerate() {
+            let id = id as u32;
+            let mut touch = |r: Reg, defines: bool| {
+                let r = r as usize;
+                spans[r] |= home[r] != UNUSED && home[r] != id;
+                home[r] = id;
+                defs[r] = defs[r].saturating_add(u8::from(defines));
+            };
+            for inst in &block.insts {
+                match inst {
+                    Inst::Const { dst, .. } | Inst::MemSize { dst } => touch(*dst, true),
+                    Inst::Mov { dst, src: a }
+                    | Inst::Un { dst, a, .. }
+                    | Inst::Load { dst, addr: a, .. } => {
+                        touch(*a, false);
+                        touch(*dst, true);
+                    }
+                    Inst::Bin { dst, a, b, .. } => {
+                        touch(*a, false);
+                        touch(*b, false);
+                        touch(*dst, true);
+                    }
+                    Inst::Store { addr, value, .. } => {
+                        touch(*addr, false);
+                        touch(*value, false);
+                    }
+                    Inst::Call { dst, args, .. } => {
+                        for arg in args {
+                            touch(*arg, false);
+                        }
+                        touch(*dst, true);
+                    }
+                }
+            }
+            match block.term {
+                Terminator::Jump(_) => {}
+                Terminator::Branch { cond, .. } => touch(cond, false),
+                Terminator::Return(r) => touch(r, false),
+            }
+        }
+        let merged = defs.iter().filter(|d| **d > 1).count() as u64;
+        let spanning = spans.iter().filter(|s| **s).count() as u64;
+        self.blocks.len() as u64 * (16 * merged + spanning) / 16
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -336,8 +396,8 @@ impl Lower<'_> {
                 self.emit(Inst::Const { dst, value: *value }, 0)?;
                 Ok(dst)
             }
-            Expr::Var(name) => self.resolve(name).ok_or_else(|| {
-                CompileError::new(0, format!("use of undeclared variable `{name}`"))
+            Expr::Var(name, line) => self.resolve(name).ok_or_else(|| {
+                CompileError::new(*line, format!("use of undeclared variable `{name}`"))
             }),
             Expr::Bin(op, a, b) => {
                 let a = self.operand(a)?;
@@ -411,7 +471,7 @@ impl Lower<'_> {
     /// circuits still make the copy the conservative, always-correct choice.
     fn operand(&mut self, expr: &Expr) -> Result<Reg, CompileError> {
         let r = self.expr(expr)?;
-        if matches!(expr, Expr::Var(_)) {
+        if matches!(expr, Expr::Var(..)) {
             let dst = self.reg();
             self.emit(Inst::Mov { dst, src: r }, 0)?;
             return Ok(dst);

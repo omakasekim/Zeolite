@@ -90,7 +90,7 @@ impl Width {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
     Int(i64),
-    Var(String),
+    Var(String, u32),
     Bin(BinOp, Box<Expr>, Box<Expr>),
     Un(UnOp, Box<Expr>),
     LogicalAnd(Box<Expr>, Box<Expr>),
@@ -433,7 +433,7 @@ impl Parser<'_> {
 
         let expr = self.expr()?;
         if self.at("=") {
-            let Expr::Var(name) = expr else {
+            let Expr::Var(name, _) = expr else {
                 return Err(self.err("only a variable can be assigned to"));
             };
             self.advance()?;
@@ -579,7 +579,7 @@ impl Parser<'_> {
                 let line = self.line;
                 self.advance()?;
                 if !self.at("(") {
-                    return Ok((Expr::Var(name), 1));
+                    return Ok((Expr::Var(name, line), 1));
                 }
                 self.advance()?;
                 let mut args = Vec::new();

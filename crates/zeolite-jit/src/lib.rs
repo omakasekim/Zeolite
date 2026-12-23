@@ -27,6 +27,12 @@ pub const DEFAULT_STACK_BUDGET: u64 = 256 << 10;
 /// Largest accepted budget, which keeps guests well inside a normal 2 MiB worker stack.
 pub const MAX_STACK_BUDGET: u64 = 1 << 20;
 
+/// Programs with a higher [`ir::Function::compile_cost`] in total are only interpreted.
+/// Replicas compile while they apply a command, so a source file built to be slow to
+/// compile (160 KB took over a minute) would otherwise stop the whole cluster. This much
+/// takes about half a second.
+const MAX_JIT_COST: u64 = 500_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub gas: u64,
@@ -125,13 +131,18 @@ impl fmt::Debug for Module {
 
 impl Module {
     /// Parses and lowers `source`, then generates native code for it.
+    ///
+    /// A program whose native compilation would take too long gets no native code, see
+    /// [`Module::has_jit`]. It runs on the interpreter with identical results.
     pub fn compile(source: &str) -> Result<Module, CompileError> {
         let program = ir::lower(&syntax::parse(source)?)?;
-        let jit = jit::JitCode::compile(&program)?;
-        Ok(Module {
-            program,
-            jit: Some(jit),
-        })
+        let cost: u64 = program.functions.iter().map(|f| f.compile_cost()).sum();
+        let jit = if cost > MAX_JIT_COST {
+            None
+        } else {
+            Some(jit::JitCode::compile(&program)?)
+        };
+        Ok(Module { program, jit })
     }
 
     /// Parses and lowers `source` for the interpreter only. No executable memory is
