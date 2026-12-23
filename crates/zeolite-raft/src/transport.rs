@@ -19,11 +19,11 @@ use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 const MAGIC: &[u8; 8] = b"ZEOLITE1";
@@ -32,13 +32,17 @@ const CONFIRM: &[u8] = b"zeolite-confirm";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INBOUND_CONNECTIONS: usize = 64;
 const AEAD_TAG_LEN: usize = 16;
+/// A snapshot travels in one frame, and a follower that needs one cannot catch up without
+/// it, so this bounds the replicated state.
+const MAX_FRAME: usize = 1 << 30;
 
 #[derive(Clone)]
 pub struct TransportConfig {
     pub id: NodeId,
     pub peers: BTreeMap<NodeId, String>,
     pub key: [u8; 32],
-    /// Upper bound on one encrypted frame. Checked before the frame is buffered.
+    /// Upper bound on one encrypted frame. Checked before the frame is buffered, and the
+    /// buffer then grows only as data arrives.
     pub max_frame: usize,
     /// Outbound queue per peer. Raft tolerates loss, so a full queue drops messages
     /// rather than blocking the consensus loop.
@@ -52,7 +56,7 @@ impl TransportConfig {
             id,
             peers,
             key,
-            max_frame: 64 << 20,
+            max_frame: MAX_FRAME,
             queue: 1024,
             reconnect_delay: Duration::from_millis(100),
         }
@@ -164,8 +168,12 @@ async fn read_frame(stream: &mut TcpStream, max: usize) -> io::Result<Vec<u8>> {
             "frame exceeds the configured limit",
         ));
     }
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).await?;
+    // The length is not authenticated, so it must not size an allocation on its own.
+    let mut buf = Vec::with_capacity(len.min(1 << 20));
+    stream.take(len as u64).read_to_end(&mut buf).await?;
+    if buf.len() < len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(buf)
 }
 
@@ -231,10 +239,14 @@ async fn server_handshake(
     Ok((client_id, rx))
 }
 
+/// The live inbound connection of each peer, as a signal that ends it.
+type Sessions = Arc<Mutex<BTreeMap<NodeId, oneshot::Sender<()>>>>;
+
 async fn serve_connection(
     mut stream: TcpStream,
     cfg: Arc<TransportConfig>,
     inbound: mpsc::Sender<Envelope>,
+    sessions: Sessions,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (peer, mut rx) = tokio::time::timeout(
@@ -244,8 +256,23 @@ async fn serve_connection(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake timed out"))??;
 
+    // A peer has one connection to this node. When it dials again, the previous one is
+    // dead even if no FIN ever arrived. Ending it here keeps half-open connections from
+    // piling up until none are left for live peers.
+    let (replaced_tx, mut replaced) = oneshot::channel();
+    if let Some(previous) = sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(peer, replaced_tx)
+    {
+        let _ = previous.send(());
+    }
+
     loop {
-        let sealed = read_frame(&mut stream, cfg.max_frame).await?;
+        let sealed = tokio::select! {
+            frame = read_frame(&mut stream, cfg.max_frame) => frame?,
+            _ = &mut replaced => return Ok(()),
+        };
         let plain = rx.open(&sealed)?;
         let mut env = codec::decode(&plain)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -304,6 +331,13 @@ async fn run_dialer(
             };
             let plain = codec::encode(&env);
             if plain.len() > cfg.max_frame {
+                eprintln!(
+                    "node {}: dropped a {} byte message to node {peer}, over the {} byte \
+                     frame limit; that node cannot catch up",
+                    cfg.id,
+                    plain.len(),
+                    cfg.max_frame
+                );
                 continue;
             }
             let sealed = match tx.seal(&plain) {
@@ -351,17 +385,21 @@ impl Transport {
         let accept_cfg = cfg.clone();
         tasks.push(tokio::spawn(async move {
             let limit = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
+            let sessions = Sessions::default();
             loop {
                 let Ok(permit) = limit.clone().acquire_owned().await else {
                     return;
                 };
                 let Ok((stream, _)) = listener.accept().await else {
+                    // Out of file descriptors, most likely. Retrying at once would spin.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
                 let cfg = accept_cfg.clone();
                 let inbound = inbound.clone();
+                let sessions = sessions.clone();
                 tokio::spawn(async move {
-                    let _ = serve_connection(stream, cfg, inbound).await;
+                    let _ = serve_connection(stream, cfg, inbound, sessions).await;
                     drop(permit);
                 });
             }
@@ -462,6 +500,72 @@ mod tests {
                 panic!("a message crossed a key mismatch");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn half_open_connections_do_not_use_up_the_slots() {
+        // Each of these is a peer that lost power: the connection never closes. More of
+        // them than there are slots used to lock every peer out for good.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let _server = Transport::start(
+            TransportConfig::new(2, BTreeMap::from([(1, "127.0.0.1:1".to_string())]), [7; 32]),
+            listener,
+            tx,
+        )
+        .unwrap();
+        let mut dead = Vec::new();
+        for _ in 0..MAX_INBOUND_CONNECTIONS {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            client_handshake(&mut stream, 1, 2, &[7; 32]).await.unwrap();
+            dead.push(stream);
+        }
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let handshake = client_handshake(&mut stream, 1, 2, &[7; 32]);
+        let mut cipher = tokio::time::timeout(Duration::from_secs(3), handshake)
+            .await
+            .expect("no slot was free")
+            .unwrap();
+        let sealed = cipher.seal(&codec::encode(&vote())).unwrap();
+        write_frame(&mut stream, &sealed).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap(), vote());
+    }
+
+    #[tokio::test]
+    async fn snapshots_over_64_mib_are_delivered() {
+        // Five Zel workloads at the largest memory size are enough to get here. Such a
+        // snapshot used to be dropped silently, and the follower never caught up.
+        let (a, _b, mut rx) = pair([7; 32], [7; 32]).await;
+        let snapshot = Envelope {
+            from: 1,
+            to: 2,
+            msg: Message::Snapshot {
+                term: 1,
+                snapshot: crate::core::Snapshot {
+                    last_index: 9,
+                    last_term: 1,
+                    data: vec![0xA5; 65 << 20],
+                },
+            },
+        };
+        let got = tokio::time::timeout(Duration::from_secs(60), async {
+            // Until the connection is up, messages may be dropped.
+            while rx.try_recv().is_err() {
+                a.send(vote());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            a.send(snapshot.clone());
+            loop {
+                match rx.recv().await.unwrap() {
+                    env if env == vote() => {}
+                    env => return env,
+                }
+            }
+        })
+        .await
+        .expect("the snapshot should arrive");
+        assert!(got == snapshot);
     }
 
     #[test]

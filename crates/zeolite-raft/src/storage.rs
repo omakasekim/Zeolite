@@ -21,6 +21,8 @@ const RECORD_HEADER: usize = 8;
 pub struct Storage {
     dir: PathBuf,
     wal: File,
+    /// Holds an exclusive lock on the directory for as long as the storage is open.
+    _lock: File,
     /// Bytes dropped from a torn tail during the most recent recovery.
     pub recovered_torn_bytes: u64,
 }
@@ -35,6 +37,25 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
+}
+
+/// Takes the directory's lock file. Two processes appending to one log would interleave
+/// their records and could vote twice in a term. The operating system drops the lock when
+/// the process ends, however it ends, so a crash never leaves a stale one behind.
+fn lock_dir(dir: &Path) -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("{} is in use by another node", dir.display()),
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 
 fn encode_record(kind: u8, body: &[u8]) -> Vec<u8> {
@@ -321,6 +342,7 @@ impl Storage {
     pub fn open(dir: impl AsRef<Path>) -> io::Result<(Storage, Recovered)> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
+        let lock = lock_dir(&dir)?;
         let _ = fs::remove_file(dir.join("wal.tmp"));
         let _ = fs::remove_file(dir.join("snapshot.tmp"));
 
@@ -365,6 +387,7 @@ impl Storage {
             Storage {
                 dir,
                 wal,
+                _lock: lock,
                 recovered_torn_bytes: torn,
             },
             recovered,
@@ -525,6 +548,19 @@ mod tests {
                 commit: 2
             }
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_directory_in_use_cannot_be_opened_twice() {
+        let dir = temp_dir("lock");
+        let (first, _) = Storage::open(&dir).unwrap();
+        let Err(error) = Storage::open(&dir) else {
+            panic!("two nodes opened one directory");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        drop(first);
+        Storage::open(&dir).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
