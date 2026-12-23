@@ -41,8 +41,8 @@ authenticated (ChaCha20-Poly1305, with per-direction keys derived from a pre-sha
 cluster key and fresh nonces).
 
 **`zeolite-jit`** compiles Zel, a small statement language over `i64`, to a register IR
-and then to native code through Cranelift. A reference interpreter runs the same IR. The
-two backends must agree exactly on results, gas used and memory contents, even for
+and then to native code through Cranelift. A reference interpreter runs the same IR, and
+takes over for programs that would take too long to compile. The two backends must agree exactly on results, gas used and memory contents, even for
 programs that trap. That property lets replicas execute a command independently and
 still reach the same state. Generated code never relies on signals: gas, bounds, division
 and recursion are all checked explicitly, so a guest fault cannot take down the host.
@@ -262,16 +262,19 @@ On a GitHub Actions runner, under nested virtualization:
 ## Versioning
 
 A bug or security fix increments `0.0.X`. New functionality or new platform support
-increments `0.X.0`. See [CHANGELOG.md](CHANGELOG.md). Each tag publishes binaries to GitHub
-Releases and a container image to `ghcr.io/omakasekim/zeolite`.
+increments `0.X.0`. See [CHANGELOG.md](CHANGELOG.md). Tags of the form `vX.0.0` publish
+binaries to GitHub Releases and a container image to `ghcr.io/omakasekim/zeolite`; the
+release workflow can also be started by hand for another tag.
 
 CI runs `cargo audit`. It reports no vulnerabilities and no warnings, with no ignored
 advisories.
 
 ## Limitations
 
-- **Hypervisor host platforms**: Hardware-accelerated microVMs require KVM on Linux (`x86_64` / `aarch64`) or `Hypervisor.framework` on macOS (`Apple Silicon` with the `com.apple.security.hypervisor` entitlement).
+- **Hypervisor host platforms**: Hardware-accelerated microVMs require KVM on Linux (`x86_64`) or `Hypervisor.framework` on macOS (`Apple Silicon` with the `com.apple.security.hypervisor` entitlement).
 - **Zel JIT target**: The Cranelift-backed native JIT targets 64-bit host architectures; unsupported hosts fall back automatically to the deterministic bytecode interpreter.
+- **Execution on the consensus thread**: `execute` calls run one after another on the thread that also drives Raft. The gas limit of one call is capped at 1,000,000,000, which took 0.4 to 0.7 seconds in native code and 5.3 seconds in the interpreter on an Apple Silicon laptop (release build). A call that long in the interpreter can cost the leader its leadership. `query` calls run outside of that thread.
+- **State size**: a snapshot is sent to a lagging node in one message, so the replicated state must stay below 1 GiB.
 - **Cluster membership changes**: Raft membership is configured statically at node startup; dynamic joint-consensus membership reconfiguration is outside the current scope.
 
 ## License

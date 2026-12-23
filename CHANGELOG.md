@@ -3,6 +3,47 @@
 Versions follow this rule: a bug or security fix increments `0.0.X`, and new functionality
 or new platform support increments `0.X.0`.
 
+## [Unreleased]
+
+Upgrade all nodes of a cluster together: a node on an older version refuses a snapshot
+larger than 64 MiB. Disk formats are unchanged.
+
+Security
+
+- A Wasm function could grow a table without limit. Tables are host memory outside of the
+  linear memory limit, and growing one costs almost no fuel. Tables now hold at most
+  131,072 elements.
+- Zel source could be written so that native compilation took minutes (160 KB took more than
+  a minute in a release build), on every replica and on the thread that drives consensus.
+  Such programs now run on the interpreter, with the same results.
+- The length of a frame is no longer used to allocate memory before the data arrives.
+
+Fixed
+
+- A long read-only query held the state lock while it ran. The consensus thread waits for the
+  same lock, so queries could stall the node and cost it its leadership.
+- A snapshot over 64 MiB was dropped without a message, so a node that needed it never caught
+  up. The limit is now 1 GiB, and a message that is still too large is reported.
+- Connections from peers that lost power were never closed. After 64 of them, a node accepted
+  no peer any more. A new connection from a peer now replaces its previous one.
+- Two processes could open the same data directory and damage each other's log. The
+  directory is now locked, with a file named `lock`.
+- When the consensus thread ended, for example after a disk error, `serve` kept answering
+  every request with an error. It now exits with the reason.
+- `GET /v1/digest` could pair the digest with the index of a different state. It also
+  encoded and hashed the whole state on a network thread, as deployment did with
+  compilation.
+- `serve` panicked on some malformed key files, accepted an empty token file, and accepted a
+  `--peer` that was given twice or that named the node itself.
+- `vm --memory-mib` with a huge value overflowed. It is now an error.
+- "use of undeclared variable" was always reported for line 0.
+- A listener that ran out of file descriptors retried in a busy loop.
+
+Documentation
+
+- KVM micro-VMs need an x86-64 host; the limitations section also listed AArch64. Only
+  `vX.0.0` tags publish releases, not every tag.
+
 ## [0.3.1] - 2026-12-22
 
 Security
