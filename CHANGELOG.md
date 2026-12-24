@@ -3,6 +3,11 @@
 Versions follow this rule: a bug or security fix increments `0.0.X`, and new functionality
 or new platform support increments `0.X.0`.
 
+## [Unreleased]
+
+### Fixed
+- 0.4.0 did not build: its `Cargo.lock` named versions of two other packages that do not exist.
+
 ## [0.4.0] - 2026-12-24
 
 Upgrade all nodes of a cluster together: a node on an older version refuses a snapshot
