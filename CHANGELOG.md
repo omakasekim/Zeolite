@@ -3,7 +3,7 @@
 Versions follow this rule: a bug or security fix increments `0.0.X`, and new functionality
 or new platform support increments `0.X.0`.
 
-## [Unreleased]
+## [0.4.2] - 2027-01-02
 
 ### Security
 - An empty `webhook_secret=`, from an unset variable in a script for example, deployed a webhook
