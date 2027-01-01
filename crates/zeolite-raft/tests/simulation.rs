@@ -97,6 +97,9 @@ struct Sim {
     next_payload: u64,
     leader_elections: u64,
     compact_every: Option<u64>,
+    /// Percent chance that a node leaves its work queued after a message instead of
+    /// draining it, which is how a driver that batches its inbox behaves.
+    batch_percent: u64,
     /// Percent chance per step that the leader is asked to hand off to a random peer.
     transfer_percent: u64,
     transfers_requested: u64,
@@ -138,6 +141,7 @@ impl Sim {
             next_payload: 0,
             leader_elections: 0,
             compact_every: None,
+            batch_percent: 0,
             transfer_percent: 0,
             transfers_requested: 0,
             transfer_requests: BTreeSet::new(),
@@ -149,6 +153,14 @@ impl Sim {
         self.nodes.keys().copied().collect()
     }
 
+    /// What a driver does once it has emptied its inbox, which can take several messages.
+    fn drain_sometimes(&mut self, id: NodeId) {
+        // Drawn only when enabled, so the other chaos tests keep their exact schedules.
+        if self.batch_percent == 0 || !self.rng.chance(self.batch_percent) {
+            self.drain(id);
+        }
+    }
+
     fn drain(&mut self, id: NodeId) {
         loop {
             let Some(node) = self.nodes.get_mut(&id) else {
@@ -158,6 +170,18 @@ impl Sim {
                 return;
             };
             if !raft.has_ready() {
+                // What a restart would recover has to be the log held in memory.
+                let usable: Vec<&Entry> = node
+                    .disk
+                    .entries
+                    .iter()
+                    .filter(|e| e.index > raft.snapshot_index())
+                    .collect();
+                assert_eq!(
+                    usable,
+                    raft.log().iter().collect::<Vec<_>>(),
+                    "node {id} holds a different log in memory and on disk"
+                );
                 break;
             }
             let ready = raft.take_ready();
@@ -296,7 +320,7 @@ impl Sim {
             if let Some(raft) = self.nodes.get_mut(&id).and_then(|n| n.raft.as_mut()) {
                 raft.tick();
             }
-            self.drain(id);
+            self.drain_sometimes(id);
         }
         let now = self.now;
         let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.in_flight)
@@ -311,7 +335,7 @@ impl Sim {
             let to = env.to;
             if let Some(raft) = self.nodes.get_mut(&to).and_then(|n| n.raft.as_mut()) {
                 raft.step(env.from, env.msg);
-                self.drain(to);
+                self.drain_sometimes(to);
             }
         }
     }
@@ -459,9 +483,16 @@ fn run_chaos_with(
     compact_every: Option<u64>,
     transfer_percent: u64,
 ) -> Sim {
-    let mut sim = Sim::new(seed, ids);
-    sim.compact_every = compact_every;
-    sim.transfer_percent = transfer_percent;
+    let sim = Sim {
+        compact_every,
+        transfer_percent,
+        ..Sim::new(seed, ids)
+    };
+    run_chaos_on(sim, seed)
+}
+
+fn run_chaos_on(mut sim: Sim, seed: u64) -> Sim {
+    let ids = &sim.ids();
     sim.drop_percent = 8;
     sim.dup_percent = 5;
     sim.max_delay = 6;
@@ -551,6 +582,18 @@ fn three_node_cluster_survives_chaos() {
 fn five_node_cluster_survives_chaos() {
     for seed in 1..=20 {
         run_chaos(seed * 0xB5297A4D, &[1, 2, 3, 4, 5], None);
+    }
+}
+
+#[test]
+fn chaos_with_messages_handled_in_batches() {
+    for seed in 1..=30 {
+        let sim = Sim {
+            compact_every: Some(2),
+            batch_percent: 85,
+            ..Sim::new(seed * 0x41C6_4E6D, &[1, 2, 3])
+        };
+        run_chaos_on(sim, seed);
     }
 }
 

@@ -614,6 +614,75 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A node that falls behind can take an append and then a snapshot before its driver
+    /// gets to write anything down.
+    #[test]
+    fn a_snapshot_over_an_unwritten_rewrite_leaves_no_stale_tail() {
+        use crate::core::{Config, Message, Raft};
+        let dir = temp_dir("stale-tail");
+        let (mut s, _) = Storage::open(&dir).unwrap();
+        s.persist(&Ready {
+            entries: (1..=5).map(|index| entry(1, index, b"old")).collect(),
+            hard_state: Some(HardState {
+                term: 1,
+                voted_for: None,
+                commit: 1,
+            }),
+            ..Ready::default()
+        })
+        .unwrap();
+        drop(s);
+
+        let (mut s, recovered) = Storage::open(&dir).unwrap();
+        let mut raft = Raft::new(Config::new(1, vec![2, 3]), recovered);
+        raft.step(
+            2,
+            Message::Append {
+                term: 2,
+                prev_index: 1,
+                prev_term: 1,
+                entries: vec![entry(2, 2, b"new"), entry(2, 3, b"new")],
+                commit: 1,
+            },
+        );
+        raft.step(
+            2,
+            Message::Snapshot {
+                term: 2,
+                snapshot: Snapshot {
+                    last_index: 3,
+                    last_term: 2,
+                    data: b"state".to_vec(),
+                },
+            },
+        );
+        s.persist(&raft.take_ready()).unwrap();
+        assert!(raft.log().is_empty());
+        drop(s);
+
+        let (_s, recovered) = Storage::open(&dir).unwrap();
+        let mut raft = Raft::new(Config::new(1, vec![2, 3]), recovered);
+        assert_eq!((raft.last_index(), raft.last_term()), (3, 2));
+        // Node 3 has the entries of term 1 and none of the committed ones of term 2.
+        raft.step(
+            3,
+            Message::Vote {
+                term: 3,
+                last_index: 5,
+                last_term: 1,
+            },
+        );
+        let vote = raft.take_ready().messages.pop().unwrap().msg;
+        assert_eq!(
+            vote,
+            Message::VoteResp {
+                term: 3,
+                granted: false
+            }
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn snapshot_rewrites_the_log_and_survives_reopen() {
         let dir = temp_dir("snapshot");

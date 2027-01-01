@@ -3,6 +3,14 @@
 Versions follow this rule: a bug or security fix increments `0.0.X`, and new functionality
 or new platform support increments `0.X.0`.
 
+## [Unreleased]
+
+### Fixed
+- A node could forget committed entries. When a follower handled an append that replaced
+  older entries and a snapshot ending at the same index in one batch, the older entries past
+  that index stayed in its log on disk. After a restart they came back, and the node could
+  vote for a candidate that lacked what had been committed.
+
 ## [0.4.1] - 2026-12-24
 
 ### Fixed

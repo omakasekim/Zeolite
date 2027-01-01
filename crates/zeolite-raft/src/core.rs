@@ -1032,15 +1032,9 @@ impl Raft {
             // The local log already extends this snapshot, so keep the suffix.
             let keep_from = (index - self.snap_index) as usize;
             self.log.drain(..keep_from);
-            if let Some(d) = self.dirty_from
-                && d <= index
-            {
-                self.dirty_from = if self.log.is_empty() {
-                    None
-                } else {
-                    Some(index + 1)
-                };
-            }
+            // What the snapshot covers needs no writing any more. The rest still does, even
+            // if it is empty: storage may hold older entries there, which have to go.
+            self.dirty_from = self.dirty_from.map(|d| d.max(index + 1));
         } else {
             self.log.clear();
             self.dirty_from = None;
