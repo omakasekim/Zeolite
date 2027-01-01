@@ -8,6 +8,8 @@ or new platform support increments `0.X.0`.
 ### Security
 - An empty `webhook_secret=`, from an unset variable in a script for example, deployed a webhook
   that anyone could sign for, and reported it as protected. It is now refused.
+- The Wasm engine is updated from wasmtime 52.0.0 to 52.0.1, which closes RUSTSEC-2026-0691,
+  RUSTSEC-2026-0692 and RUSTSEC-2026-0693.
 
 ### Fixed
 - A node could forget committed entries. When a follower handled an append that replaced
