@@ -5,6 +5,10 @@ or new platform support increments `0.X.0`.
 
 ## [Unreleased]
 
+### Security
+- An empty `webhook_secret=`, from an unset variable in a script for example, deployed a webhook
+  that anyone could sign for, and reported it as protected. It is now refused.
+
 ### Fixed
 - A node could forget committed entries. When a follower handled an append that replaced
   older entries and a snapshot ending at the same index in one batch, the older entries past

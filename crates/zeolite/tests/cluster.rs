@@ -819,6 +819,13 @@ async fn webhooks_verify_their_signature() {
         assert_eq!(r.status, 401, "{bad}");
     }
 
+    // Anyone can sign with an empty secret, so it must not pass for protection.
+    let path = "/v1/functions/acme/hook?kind=wasm&webhook_secret=";
+    let r = http(s.addr, "PUT", path, &[], &echo_wasm()).await;
+    assert_eq!(r.status, 400);
+    let r = http(s.addr, "POST", "/hooks/acme/hook", &header, body).await;
+    assert_eq!(r.status, 200, "the previous deployment stays in place");
+
     // A function deployed without a secret is a public webhook.
     let path = "/v1/functions/acme/open?kind=wasm";
     assert_eq!(

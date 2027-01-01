@@ -516,6 +516,9 @@ async fn deploy(
             }
         }
         "wasm" => {
+            if query.webhook_secret.as_deref() == Some("") {
+                return error(StatusCode::BAD_REQUEST, "webhook_secret is empty");
+            }
             // Validating here keeps broken modules out of the replicated log entirely.
             // Compiling can take seconds, so it must not occupy an async worker: those also
             // carry the consensus traffic.
