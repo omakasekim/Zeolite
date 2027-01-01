@@ -293,18 +293,21 @@ async fn run_dialer(
 ) {
     let mut pending: Option<Envelope> = None;
     loop {
-        let connected = async {
+        // The limit covers the connection too. The operating system would wait minutes for a
+        // host that is down, and then notice late that it is back.
+        let connected = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let mut stream = TcpStream::connect(&addr).await?;
             stream.set_nodelay(true)?;
-            let tx = tokio::time::timeout(
-                HANDSHAKE_TIMEOUT,
-                client_handshake(&mut stream, cfg.id, peer, &cfg.key),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake timed out"))??;
+            let tx = client_handshake(&mut stream, cfg.id, peer, &cfg.key).await?;
             Ok::<_, io::Error>((stream, tx))
-        }
-        .await;
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "connecting timed out",
+            ))
+        });
 
         let (mut stream, mut tx) = match connected {
             Ok(pair) => pair,
@@ -566,6 +569,56 @@ mod tests {
         .await
         .expect("the snapshot should arrive");
         assert!(got == snapshot);
+    }
+
+    /// A host that is down swallows connection requests, and the operating system repeats them
+    /// at growing intervals, up to a minute apart. Linux treats a full accept queue the same way.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_peer_that_swallowed_connection_requests_is_reached_soon_after_it_returns() {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let lb = socket.listen(1).unwrap();
+        let ab = lb.local_addr().unwrap();
+        let attempt = || tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(ab));
+        let mut queued = Vec::new();
+        while let Ok(stream) = attempt().await {
+            queued.push(stream.unwrap());
+        }
+
+        let la = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let aa = la.local_addr().unwrap();
+        let (tx_a, _rx_a) = mpsc::channel(16);
+        let a = Transport::start(
+            TransportConfig::new(1, BTreeMap::from([(2, ab.to_string())]), [7; 32]),
+            la,
+            tx_a,
+        )
+        .unwrap();
+        // Left alone, Linux repeats the request after 11 seconds and then not before 19, or after
+        // 7 and not before 15, depending on its version.
+        tokio::time::sleep(Duration::from_millis(11_500)).await;
+        for _ in 0..queued.len() {
+            lb.accept().await.unwrap();
+        }
+        let (tx_b, mut rx_b) = mpsc::channel(16);
+        let _b = Transport::start(
+            TransportConfig::new(2, BTreeMap::from([(1, aa.to_string())]), [7; 32]),
+            lb,
+            tx_b,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                a.send(vote());
+                tokio::select! {
+                    got = rx_b.recv() => return assert_eq!(got.unwrap(), vote()),
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        })
+        .await
+        .expect("the peer should be reached again");
     }
 
     #[test]

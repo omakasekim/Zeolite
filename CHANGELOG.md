@@ -10,6 +10,9 @@ or new platform support increments `0.X.0`.
   older entries and a snapshot ending at the same index in one batch, the older entries past
   that index stayed in its log on disk. After a restart they came back, and the node could
   vote for a candidate that lacked what had been committed.
+- After a peer's machine was down for a while, a node could take up to a minute to connect to it
+  again, which kept the peer out of the cluster. Connecting now gives up after 5 seconds and
+  starts over.
 
 ## [0.4.1] - 2026-12-24
 
